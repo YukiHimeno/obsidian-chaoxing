@@ -174,6 +174,10 @@ export class SubmitPreviewModal extends Modal {
 		this.contentEl.createEl("p", {
 			text: `共 ${rows.length} 题，已作答 ${rows.length - unanswered} 题${unanswered ? `，未作答 ${unanswered} 题（红色行）` : ""}`,
 		});
+		this.contentEl.createEl("p", {
+			cls: "chaoxing-submit-prerequisite",
+			text: "首次使用插件交卷前，请先分别在学习通官方客户端和网页版打开此作业并各保存一次草稿；完成后再回到插件确认交卷。",
+		});
 
 		if (problems.length > 0) {
 			const details = this.contentEl.createEl("details", { cls: "chaoxing-problems" });

@@ -397,15 +397,33 @@ export class ChaoxingApi {
 	async submitPhoneQuestion(
 		fields: Record<string, string>,
 		draft: boolean,
-	): Promise<{ ok: boolean; msg: string; answerId?: string }> {
-		const form = { ...fields, tempSave: draft ? "true" : "false" };
+		referer = `${HOST_API}/mooc-ans/work/phone/doHomeWork`,
+	): Promise<{ ok: boolean; msg: string; answerId?: string; debug?: Record<string, unknown> }> {
+		const form: Record<string, string> = { ...fields, tempSave: draft ? "true" : "false" };
+		const debugBase = {
+			endpoint: `${HOST_API}/mooc-ans/work/phone/doNormalHomeWorkSubmit?tempSave=${draft}`,
+			refererPath: new URL(referer).pathname,
+			refererParameterNames: Array.from(new URL(referer).searchParams.keys()),
+			requestHeaders: { "X-Requested-With": "XMLHttpRequest", Accept: "application/json, text/javascript, */*; q=0.01" },
+			tempSave: draft,
+			requestFieldNames: Object.keys(form)
+				.map((key) => key.replace(/(answer|answers|blankNum|type|score)\d+$/i, "$1<questionId>"))
+				.sort(),
+			identifierLengths: Object.fromEntries(
+				["courseId", "classId", "workRelationId", "workRelationAnswerId", "questionId", "index"].map((key) => [
+					key,
+					form[key]?.length ?? 0,
+				]),
+			),
+			answerFieldCount: Object.keys(form).filter((key) => /^answers?\d|^blankNum\d|^answer\d/.test(key)).length,
+		};
 		const res = await this.http.request({
-			url: `${HOST_API}/mooc-ans/work/phone/doNormalHomeWorkSubmit?tempSave=${draft}`,
+			url: debugBase.endpoint,
 			method: "POST",
 			body: new URLSearchParams(form).toString(),
 			contentType: "application/x-www-form-urlencoded; charset=UTF-8",
 			mobile: true,
-			referer: `${HOST_API}/mooc-ans/work/phone/doHomeWork`,
+			referer,
 			extraHeaders: {
 				"X-Requested-With": "XMLHttpRequest",
 				Origin: HOST_API,
@@ -415,13 +433,28 @@ export class ChaoxingApi {
 		const text = res.text ?? "";
 		if (looksLikeLogin(text)) throw new ChaoxingAuthError();
 		try {
-			const parsed = res.json as { status?: unknown; msg?: unknown; answerId?: unknown };
+			const parsed = res.json as {
+				status?: unknown;
+				msg?: unknown;
+				answerId?: unknown;
+			};
 			const ok = parsed?.status === true || parsed?.status === "true";
 			const answerId = parsed?.answerId !== undefined && parsed?.answerId !== null ? String(parsed.answerId) : undefined;
-			return { ok, msg: String(parsed?.msg ?? (ok ? "成功" : "服务器未返回成功")), answerId };
+			const msg = String(parsed?.msg ?? (ok ? "成功" : "服务器未返回成功"));
+			return {
+				ok,
+				msg,
+				answerId,
+				debug: ok ? undefined : { ...debugBase, httpStatus: res.status, serverMessage: msg },
+			};
 		} catch {
 			const ok = /"status"\s*:\s*true/i.test(text);
-			return { ok, msg: text.replace(/\s+/g, " ").slice(0, 120) || "服务器未返回 JSON" };
+			const msg = text.replace(/\s+/g, " ").slice(0, 120) || "服务器未返回 JSON";
+			return {
+				ok,
+				msg,
+				debug: ok ? undefined : { ...debugBase, httpStatus: res.status, responseLength: text.length },
+			};
 		}
 	}
 
@@ -432,11 +465,11 @@ export class ChaoxingApi {
 		opts: { draft?: boolean; onProgress?: (done: number, total: number) => void } = {},
 	): Promise<SubmitResult> {
 		const draft = Boolean(opts.draft);
-		const failed: string[] = [];
 		let succeeded = 0;
 		let done = 0;
+		let answerId = paper.questions[0]?.submitFields?.["workRelationAnswerId"] || paper.hiddenFields["workRelationAnswerId"] || "";
 
-		for (const answer of answers) {
+		for (const [index, answer] of answers.entries()) {
 			const question = paper.questions.find((q) => q.id === answer.questionId);
 			const form = buildPhoneSubmitForm(question, answer, draft);
 			// 该题页面字段缺失时，用整页字段补齐关键项
@@ -445,23 +478,41 @@ export class ChaoxingApi {
 					if (!(key in form) && !/^(answer|type|score)/i.test(key)) form[key] = value;
 				}
 			}
-			const result = await this.submitPhoneQuestion(form, draft);
+			// 每题都会更新作答记录；正式提交时只能在最后一题结束记录。
+			// 中间题先暂存，并把服务器返回的新记录 ID 带到下一题。
+			const tempSave = draft || index < answers.length - 1;
+			if (answerId) form["workRelationAnswerId"] = answerId;
+			const refererParams = new URLSearchParams({
+				courseId: form["courseId"] ?? "",
+				classId: form["classId"] ?? "",
+				workId: form["workRelationId"] ?? "",
+				workAnswerId: answerId || form["workRelationAnswerId"] || "",
+				cpi: paper.submitContext?.cpi ?? "",
+				knowledgeid: form["knowledgeid"] || "0",
+				enc: form["enc"] ?? "",
+				mooc: "1",
+				source: form["source"] || "0",
+				index: form["index"] ?? String(index),
+			});
+			if (form["encWork"]) refererParams.set("encWork", form["encWork"]);
+			const referer = `${HOST_API}/mooc-ans/work/phone/doHomeWork?${refererParams.toString()}`;
+			const result = await this.submitPhoneQuestion(form, tempSave, referer);
 			done++;
 			opts.onProgress?.(done, answers.length);
-			if (result.ok) succeeded++;
-			else failed.push(`${question?.typeName ?? "题目"}#${answer.questionId}：${result.msg}`);
+			if (!result.ok) {
+				return {
+					ok: false,
+					msg: `共 ${answers.length} 题，成功 ${succeeded} 题；${question?.typeName ?? "题目"}#${answer.questionId} 提交失败：${result.msg}`,
+					debug: result.debug,
+				};
+			}
+			succeeded++;
+			if (result.answerId) answerId = result.answerId;
 		}
 
-		if (failed.length === 0) {
-			return {
-				ok: true,
-				msg: draft ? `已暂存 ${succeeded}/${answers.length} 题` : `已提交 ${succeeded}/${answers.length} 题`,
-			};
-		}
-		const detail = failed.slice(0, 3).join("；");
 		return {
-			ok: false,
-			msg: `共 ${answers.length} 题，成功 ${succeeded} 题；失败：${detail}${failed.length > 3 ? ` 等 ${failed.length} 题` : ""}`,
+			ok: true,
+			msg: draft ? `已暂存 ${succeeded}/${answers.length} 题` : `已提交 ${succeeded}/${answers.length} 题`,
 		};
 	}
 

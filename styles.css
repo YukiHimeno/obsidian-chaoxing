@@ -81,6 +81,15 @@
 	margin-bottom: 0.5em;
 }
 
+.chaoxing-submit-prerequisite {
+	margin: 0.6em 0;
+	padding: 0.65em 0.8em;
+	border-left: 3px solid var(--text-warning);
+	border-radius: var(--radius-s);
+	background: var(--background-secondary);
+	color: var(--text-warning);
+}
+
 .chaoxing-help {
 	color: var(--text-muted);
 }

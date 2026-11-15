@@ -87,8 +87,9 @@ export class ChaoxingHttp {
 			...req.extraHeaders,
 		};
 		if (req.mobile) {
-			headers["X-Requested-With"] = "com.chaoxing.mobile";
-			headers["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8";
+			headers["X-Requested-With"] = req.extraHeaders?.["X-Requested-With"] ?? "com.chaoxing.mobile";
+			headers["Accept"] =
+				req.extraHeaders?.Accept ?? "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8";
 			headers["Upgrade-Insecure-Requests"] = "1";
 		}
 		if (req.referer) headers["Referer"] = req.referer;

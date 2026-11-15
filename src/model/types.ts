@@ -72,6 +72,8 @@ export interface Question {
 export interface Paper {
 	title?: string;
 	questions: Question[];
+	/** 手机端逐题页 Referer 所需的上下文（不进入提交表单） */
+	submitContext?: { cpi: string };
 	/** 提交方式：手机端逐题（doNormalHomeWorkSubmit）或网页端一次交卷（addStudentWorkNew） */
 	submitMode: "phone" | "web";
 	/** 提交时需要原样带回的表单隐藏字段（不含答案字段） */
@@ -101,6 +103,8 @@ export interface Answer {
 export interface SubmitResult {
 	ok: boolean;
 	msg: string;
+	/** 失败时记录脱敏后的请求诊断（不含作答内容或 Cookie） */
+	debug?: Record<string, unknown>;
 }
 
 export const QUESTION_KIND_BY_CODE: Record<string, QuestionKind> = {

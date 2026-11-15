@@ -222,7 +222,10 @@ export class Session {
 			this.host.onChanged?.();
 			new Notice(`${stamp}成功：${result.msg}`);
 		} else {
-			new Notice(`服务器返回：${result.msg}`, 8000);
+			const dump = result.debug
+				? await this.dumpDebug("submit", JSON.stringify(result.debug, null, 2), { overwrite: true })
+				: null;
+			new Notice(`服务器返回：${result.msg}${dump ? `；脱敏诊断已保存到 ${dump}` : ""}`, 10000);
 		}
 	}
 
@@ -334,6 +337,7 @@ export class Session {
 		await this.collectRemainingQuestions(item, enter, paper, firstHtml, markdownOpts);
 
 		// 留一份最近一次成功解析的试卷页，出问题时便于对照排查（每次覆盖）
+		paper.submitContext = { cpi: enter.cpi || item.cpi };
 		await this.dumpDebug("paper", firstHtml, { overwrite: true });
 		return paper;
 	}
