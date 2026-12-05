@@ -39,11 +39,10 @@ jobs:
                   GH_TOKEN: ${{ github.token }}
               run: |
                   tag="${GITHUB_REF_NAME}"
+                  notes="构建自 ${GITHUB_SHA}。下载 main.js、manifest.json、styles.css 三个文件，放进库内 .obsidian/plugins/chaoxing-homework/ 目录即可。"
                   gh release create "$tag" main.js manifest.json styles.css \
                     --title "$tag" \
-                    --notes "构建自 ${GITHUB_SHA}。
-
-            下载 main.js、manifest.json、styles.css 三个文件，放进库内 .obsidian/plugins/chaoxing-homework/ 目录即可。"
+                    --notes "$notes"
 
             - name: 更新滚动预发布 latest（手动触发）
               if: github.event_name == 'workflow_dispatch'
