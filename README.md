@@ -15,17 +15,25 @@
 
 ## 安装
 
-1. 从 [Releases] 或本仓库下载 `manifest.json`、`main.js`、`styles.css`、`assets/font_map.txt`；
-2. 在你的 vault 里新建目录 `<vault>/.obsidian/plugins/chaoxing-homework/`；
-3. 把上面的文件按原目录结构放进去（`assets/` 要一起放，否则字体加密页面无法解码）；
-4. 在 Obsidian 的「设置 → 第三方插件」中启用「超星学习通作业」。
+构建产物 `main.js` **不在源码仓库里**，随 [Releases](../../releases) 发布（每次推送 `v*` 标签由
+GitHub Actions 构建并发布；另有滚动预发布 `latest`，始终是 main 分支的最新构建）。
+
+1. 到 [Releases](../../releases) 下载最新版的 `manifest.json`、`main.js`、`styles.css`；
+2. 再从本仓库下载 `assets/font_map.txt`（字体加密解码表）；
+3. 在你的 vault 里新建目录 `<vault>/.obsidian/plugins/chaoxing-homework/`；
+4. 把上面的文件按原目录结构放进去（`assets/` 要一起放，否则字体加密页面无法解码）；
+5. 在 Obsidian 的「设置 → 第三方插件」中启用「超星学习通作业」。
 
 从源码构建：
 
 ```bash
 npm install
-npm run build      # 产出 main.js
+npm run build      # 产出 main.js（本地生成，不入库）
 ```
+
+发布新版本：把 `manifest.json` / `package.json` 的版本号改好后推送 `v<版本号>` 标签，
+`.github/workflows/release.yml` 会自动构建并创建 Release。
+
 
 ## 使用
 

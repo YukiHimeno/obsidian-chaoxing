@@ -1,0 +1,61 @@
+name: 发布构建产物
+
+# 构建产物（main.js）不在源码仓库里，改为随 Release 发布：
+#   - 推送 v* 标签            → 发布正式版 Release
+#   - 手动运行（workflow_dispatch）→ 更新滚动预发布 "latest"（始终是 main 分支最新构建）
+on:
+    push:
+        tags:
+            - "v*"
+    workflow_dispatch:
+
+permissions:
+    contents: write
+
+jobs:
+    release:
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v4
+
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: "20"
+                  cache: npm
+
+            - run: npm ci
+
+            - name: 类型检查 + 构建
+              run: npm run build
+
+            - name: 校验构建产物
+              run: |
+                  test -s main.js
+                  node -e "const m=require('./manifest.json');console.log('version',m.version)"
+
+            - name: 发布正式版（v* 标签）
+              if: startsWith(github.ref, 'refs/tags/v')
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  tag="${GITHUB_REF_NAME}"
+                  gh release create "$tag" main.js manifest.json styles.css \
+                    --title "$tag" \
+                    --notes "构建自 ${GITHUB_SHA}。
+
+            下载 main.js、manifest.json、styles.css 三个文件，放进库内 .obsidian/plugins/chaoxing-homework/ 目录即可。"
+
+            - name: 更新滚动预发布 latest（手动触发）
+              if: github.event_name == 'workflow_dispatch'
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  tag="latest"
+                  notes="main 分支最新构建（${GITHUB_SHA}）。可能不稳定，正式版请用 v* 标签的 Release。"
+                  if gh release view "$tag" >/dev/null 2>&1; then
+                    gh release delete "$tag" --yes
+                  fi
+                  git tag -f "$tag" "$GITHUB_SHA"
+                  git push -f origin "refs/tags/$tag"
+                  gh release create "$tag" main.js manifest.json styles.css \
+                    --title "latest" --prerelease --notes "$notes"

@@ -1,6 +1,7 @@
-# 依赖与构建产物
+# 依赖与构建产物（构建产物随 GitHub Release 发布，不入库）
 node_modules/
 build/
+main.js
 .venv/
 __pycache__/
 *.pyc
