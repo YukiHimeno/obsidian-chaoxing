@@ -29,10 +29,52 @@ export class ChaoxingHttpError extends Error {
 	}
 }
 
+export class ChaoxingTimeoutError extends Error {
+    constructor(msg: string) {
+        super(msg);
+        this.name = "ChaoxingTimeoutError";
+    }
+}
+
+/** 默认超时：普通请求 45 秒；附件上传由调用方单独放宽 */
+const DEFAULT_TIMEOUT_MS = 45_000;
+
+/**
+ * 给没有超时参数的 `requestUrl` 包一层超时。
+ * 超时只是不再等这个 Promise——底层请求不会被取消，所以交卷这类 POST 超时后
+ * 结果「不明」，调用方必须重新取页面确认状态，绝不能直接重发。
+ */
+function withTimeout<T>(promise: Promise<T>, ms: number, req: HttpRequest): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+        const timer = setTimeout(() => {
+            reject(
+                new ChaoxingTimeoutError(
+                    `${req.method ?? "GET"} ${req.url.slice(0, 120)} 超过 ${Math.round(ms / 1000)} 秒没有响应`,
+                ),
+            );
+        }, ms);
+        promise.then(
+            (value) => {
+                clearTimeout(timer);
+                resolve(value);
+            },
+            (error) => {
+                clearTimeout(timer);
+                reject(error);
+            },
+        );
+    });
+}
+
 export interface HttpRequest {
 	url: string;
 	method?: "GET" | "POST";
-	body?: string;
+    body?: string | ArrayBuffer;
+    /**
+     * 单次请求超时（毫秒）。Obsidian 的 `requestUrl` 没有超时参数，这里在它外面包一层
+     * Promise.race；超时后请求本身不会被取消，只是结果不再使用。
+     */
+    timeoutMs?: number;
 	contentType?: string;
 	/** 用手机端 UA + X-Requested-With: com.chaoxing.mobile（学习通 App 的调用方式） */
 	mobile?: boolean;
@@ -59,8 +101,18 @@ export function detectBlockedPage(text: string): string | null {
 	if (text.includes("无效的权限,code=2")) return "无效的权限（code=2），请重新进入课程后再试";
 	if (text.includes("无效的请求参数")) return "请求参数无效（通常是 enc 过期），请重试";
 	if (text.includes("抱歉，您没有查看该页面的权限")) return "没有查看该页面的权限，Cookie 可能已过期";
-	return null;
+    // 反爬中间页（第三方客户端也是靠 antispider 关键字识别的）；只在页头判断，避免正常页面里
+    // 出现的脚本文本造成误判
+    if (/antispider/i.test(text.slice(0, 2000))) return "触发了超星反爬验证，请稍后再试";
+    return null;
 }
+
+function delay(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** 只对幂等的 GET 重试；交卷这类 POST 绝不能重发（会重复提交） */
+const MAX_ATTEMPTS = 3;
 
 export class ChaoxingHttp {
 	constructor(
@@ -95,21 +147,42 @@ export class ChaoxingHttp {
 		if (req.referer) headers["Referer"] = req.referer;
 		if (req.contentType) headers["Content-Type"] = req.contentType;
 
-		const res = await requestUrl({
-			url: req.url,
-			method: req.method ?? "GET",
-			headers,
-			body: req.body,
-			throw: false,
-		});
+        let lastError: unknown;
+        for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+            try {
+                const res = await withTimeout(
+                    requestUrl({
+                        url: req.url,
+                        method: req.method ?? "GET",
+                        headers,
+                        body: req.body,
+                        throw: false,
+                    }),
+                    req.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+                    req,
+                );
 
-		this.mergeCookiesSafely(res);
-		// 排障用：Obsidian 里 Ctrl+Shift+I 打开控制台就能看到每一步请求
-		console.debug(
-			`[chaoxing] ${req.method ?? "GET"} ${res.status} ${req.url.slice(0, 160)} (${(res.text ?? "").length} 字符)`,
-		);
-		return res;
-	}
+                this.mergeCookiesSafely(res);
+                // 排障用：Obsidian 里 Ctrl+Shift+I 打开控制台就能看到每一步请求
+                console.debug(
+                    `[chaoxing] ${req.method ?? "GET"} ${res.status} ${req.url.slice(0, 160)} (${(res.text ?? "").length} 字符)`,
+                );
+                const retryable = (req.method ?? "GET") === "GET" && (res.status >= 500 || res.status === 429);
+                if (retryable && attempt < MAX_ATTEMPTS) {
+                    console.warn(`[chaoxing] HTTP ${res.status}，${600 * attempt}ms 后第 ${attempt + 1} 次重试`);
+                    await delay(600 * attempt);
+                    continue;
+                }
+                return res;
+            } catch (error) {
+                lastError = error;
+                if ((req.method ?? "GET") !== "GET" || attempt >= MAX_ATTEMPTS) throw error;
+                console.warn(`[chaoxing] 请求异常，${600 * attempt}ms 后第 ${attempt + 1} 次重试`, error);
+                await delay(600 * attempt);
+            }
+        }
+        throw lastError instanceof Error ? lastError : new Error("请求失败");
+    }
 
 	/** Cookie 记账是尽力而为，绝不能因为它让正常请求失败 */
 	private mergeCookiesSafely(res: RequestUrlResponse): void {

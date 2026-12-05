@@ -4,7 +4,8 @@ import { ChaoxingAuthError } from "../api/http";
 import { base64ToBytes, buildDecoder, extractEncryptedFontBytes, FontDecoder, FontHashTable } from "../model/font";
 import { md5Hex } from "../model/md5";
 import { PaperPageError, detectQuestionTotal, extractPageTip, parsePaper } from "../model/html";
-import { Course, EnterInfo, Paper, WorkListItem, QUESTION_TYPE_NAME } from "../model/types";
+import { Course, EnterInfo, Paper, SubmitResult, WorkListItem, QUESTION_TYPE_NAME } from "../model/types";
+import { extractAttachmentRefs } from "../model/attachments";
 import { ChaoxingSettings, noteStyleOf } from "../settings";
 import {
 	buildSubmission,
@@ -189,22 +190,34 @@ export class Session {
 			if (!confirmed) return;
 		}
 
-		// 手机端逐题提交会发很多请求，给个进度提示
-		let progress: Notice | null = null;
-		if (paper.submitMode === "phone" && answers.length > 3) {
-			progress = new Notice(`正在逐题${draft ? "暂存" : "提交"} 0/${answers.length}…`, 0);
-		}
-		const result = await this.withErrors(
-			() =>
-				this.host.api.submitWork(paper, answers, {
-					draft,
-					onProgress: (done, total) =>
-						progress?.setMessage(`正在逐题${draft ? "暂存" : "提交"} ${done}/${total}…`),
-				}),
-			"提交失败",
-		);
-		progress?.hide();
-		if (!result) return;
+        // 手机端逐题提交会发很多请求，给个进度提示
+        let progress: Notice | null = null;
+        if (paper.submitMode === "phone" && answers.length > 3) {
+            progress = new Notice(`正在逐题${draft ? "暂存" : "提交"} 0/${answers.length}…`, 0);
+        }
+        // 优先走网页端整卷提交：提交地址、隐藏字段、题目 id 都由页面给出，一次请求交完，
+        // 填空/简答按富文本提交；网页端不可用时回退手机端逐题链路。
+        const webResult = await this.tryWebSubmit(item, answers, draft);
+        if (!webResult && answers.some((answer) => extractAttachmentRefs(answer.value).refs.length > 0)) {
+            new Notice(
+                "答案里嵌了本地附件，但这份作业只能走手机端逐题链路（不支持附件上传），已取消提交；附件请到官方网页端上传",
+                10000,
+            );
+            return;
+        }
+        const result =
+            webResult ??
+            (await this.withErrors(
+                () =>
+                    this.host.api.submitWork(paper, answers, {
+                        draft,
+                        onProgress: (done, total) =>
+                            progress?.setMessage(`正在逐题${draft ? "暂存" : "提交"} ${done}/${total}…`),
+                    }),
+                "提交失败",
+            ));
+        progress?.hide();
+        if (!result) return;
 
 		if (result.ok) {
 			// 记录写进 frontmatter：写正文会在文件末尾（= 最后一题的作答小节）多加一行，
@@ -229,7 +242,125 @@ export class Session {
 		}
 	}
 
-	// ---------- 内部工具 ----------
+    /**
+     * 网页端整卷提交（第三方客户端用的那套）。
+     *
+     * 提交地址、隐藏字段、题目 id 都来自试卷页，一次请求交完；填空/简答按富文本提交。
+     * 取不到网页端试卷（入口找不到 / 页面没有作答表单 / 没有题目）时返回 null，
+     * 调用方回退手机端逐题链路；已经拿到提交结果（成功或服务器拒绝）则原样返回。
+     */
+    private async tryWebSubmit(
+        item: WorkListItem,
+        answers: import("../model/types").Answer[],
+        draft: boolean,
+    ): Promise<SubmitResult | null> {
+        let web;
+        try {
+            web = await this.host.api.fetchWebPaper(item);
+        } catch (error) {
+            console.warn("[chaoxing] 网页端取卷失败，回退手机端链路", error);
+            return null;
+        }
+        if (!web || !web.action || web.questions.length === 0) return null;
+
+        // 题型以网页端页面为准（提交时服务器认的是页面上的 answertype）
+        const byId = new Map(web.questions.map((q) => [q.id, q]));
+        const usable = answers
+            .filter((answer) => byId.has(answer.questionId))
+            .map((answer) => ({ ...answer, typeCode: byId.get(answer.questionId)!.typeCode }));
+
+        // 简答/论述里嵌的本地图片、文件：先上传，再把返回的 HTML 接在答案富文本后面
+        // （客户端 putAnswers：type 4/6 = textToHtml(text) + 附件 HTML）。
+        // 任何一个附件传不上去就整份不交——宁可停在这里，也不要交一份缺附件的作业。
+        const prepared: typeof usable = [];
+        const attachments: Record<string, string[]> = {};
+        for (const answer of usable) {
+            const isTextType = answer.typeCode === "4" || answer.typeCode === "6";
+            if (!isTextType || !answer.value) {
+                prepared.push(answer);
+                continue;
+            }
+            const { text, refs } = extractAttachmentRefs(answer.value);
+            if (refs.length === 0) {
+                prepared.push(answer);
+                continue;
+            }
+            const htmls: string[] = [];
+            for (const ref of refs) {
+                const file = this.resolveVaultFile(ref.target);
+                if (!file) {
+                    return { ok: false, msg: `附件「${ref.target}」在库里找不到，已取消提交（没有交任何内容）` };
+                }
+                try {
+                    const data = await this.app.vault.readBinary(file);
+                    const uploaded = await this.host.api.uploadWebAttachment(web, { name: file.name, data });
+                    htmls.push(uploaded.html);
+                } catch (error) {
+                    if (error instanceof ChaoxingAuthError) throw error;
+                    const reason = error instanceof Error ? error.message : String(error);
+                    return { ok: false, msg: `附件「${file.name}」上传失败：${reason}；已取消提交（没有交任何内容）` };
+                }
+            }
+            if (htmls.length > 0) attachments[answer.questionId] = htmls;
+            prepared.push({ ...answer, value: text });
+        }
+
+        try {
+            return await this.host.api.submitWebPaper(web, prepared, { draft, attachments });
+        } catch (error) {
+            if (error instanceof ChaoxingAuthError) throw error;
+            return this.recoverWebSubmit(item, prepared, error);
+        }
+    }
+
+    /**
+     * 提交请求本身失败（超时 / 断网 / 5xx）时的恢复。
+     *
+     * 交卷 POST 不幂等，绝不能重发；这里只重新取一次试卷页，看服务器那边的实际状态，再如实告诉用户：
+     * 页面已没有作答表单 → 多半已经交上；页面有作答 → 作答已写入但交卷未确认；页面空白 → 没生效，可以重试。
+     */
+    private async recoverWebSubmit(
+        item: WorkListItem,
+        answers: import("../model/types").Answer[],
+        error: unknown,
+    ): Promise<SubmitResult> {
+        const reason = error instanceof Error ? error.message : String(error);
+        let state = "没能确认服务器上的状态";
+        try {
+            const fresh = await this.host.api.fetchWebPaper(item);
+            if (!fresh) {
+                state = "重新取卷失败，状态未知";
+            } else if (fresh.viewOnly || !fresh.action) {
+                state = "重新取卷后页面已经没有作答表单，看起来已经交上去了，请到网页端确认";
+            } else {
+                const saved = fresh.questions.filter((q) => (q.existingAnswer ?? "").trim().length > 0).length;
+                const sent = answers.filter((a) => a.answered).length;
+                state =
+                    saved > 0
+                        ? `重新取卷后页面上有 ${saved} 道题带作答（本次作答 ${sent} 题），作答已写入，但交卷没有确认；请到网页端确认是否已提交`
+                        : "重新取卷后页面上没有任何作答，这次提交应该没有生效，可以重试";
+            }
+        } catch (again) {
+            state = `重新取卷也失败了（${again instanceof Error ? again.message : String(again)}）`;
+        }
+        return {
+            ok: false,
+            msg: `提交请求没有成功返回：${reason}。${state}`,
+            debug: { stage: "webSubmit", reason },
+        };
+    }
+
+    /** 把笔记里的 `![[文件]]` / `![alt](路径)` 解析成库内文件：先按路径找，再按文件名找 */
+    private resolveVaultFile(target: string): TFile | null {
+        const direct =
+            this.app.vault.getAbstractFileByPath(target) ??
+            this.app.vault.getAbstractFileByPath(normalizePath(target));
+        if (direct instanceof TFile) return direct;
+        const name = target.split("/").pop() ?? target;
+        return this.app.vault.getFiles().find((file) => file.name === name) ?? null;
+    }
+
+    // ---------- 内部工具 ----------
 
 	private async activeNoteContext(): Promise<{
 		file: TFile;

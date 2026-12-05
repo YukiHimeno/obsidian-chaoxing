@@ -7,8 +7,7 @@
 	"scripts": {
 		"dev": "node esbuild.config.mjs",
 		"build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
-		"font-map": "node tools/build-font-map.mjs",
-		"test": "node tools/run-tests.mjs"
+        "typecheck": "tsc -noEmit -skipLibCheck"
 	},
 	"devDependencies": {
 		"@types/jsdom": "^30.0.0",

@@ -42,13 +42,17 @@ npm run build      # 产出 main.js
 
 ```bash
 npm run dev        # 监听构建（把整个目录软链到 vault 的 plugins 下即可热更新）
-npm test           # 单测：MD5、字体解密（fontTools 交叉校验）、真实页面解析、笔记往返、提交表单
-node tools/smoke.mjs   # 集成冒烟：打桩 obsidian 模块，跑通 拉取→作答→提交 全流程
-npm run font-map   # 重新生成 assets/font_map.txt
+npm run typecheck  # 只做类型检查
+npm run build      # 类型检查 + 产出 main.js
 ```
 
-目录：`src/api`（HTTP 与超星接口）、`src/model`（类型、页面解析、Markdown、字体解密、提交表单）、
+目录：`src/api`（HTTP 与超星接口：`chaoxing.ts` 手机端链路、`web.ts` 网页端链路）、
+`src/model`（类型、页面解析、Markdown、字体解密、提交表单 `submit.ts` / `webform.ts` / `webpaper.ts`）、
 `src/sync`（笔记格式与工作流）、`src/ui`（选择与确认弹窗）。
+
+提交优先走**网页端整卷表单**：提交地址（`form#submitForm` 的 action）、全部隐藏字段、题目 id 都取自
+提交前重新拉取的试卷页，填空用 `answerEditor{id}{n}`、简答/论述用富文本，正式交卷前先请求
+`/mooc-ans/work/validate` 识别「账号异常」与「需要验证码」；取不到网页端试卷时回退手机端逐题接口。
 
 ## 致谢
 

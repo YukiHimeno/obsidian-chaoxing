@@ -1,7 +1,10 @@
 import { MarkdownOptions, checkPaperPage, extractEnterInfo, parseHtml, parsePaper } from "../model/html";
 import { buildPhoneSubmitForm, buildSubmitForm } from "../model/submit";
 import { Answer, Course, EnterInfo, Paper, SubmitResult, WorkListItem } from "../model/types";
-import { ChaoxingAuthError, ChaoxingHttp, ChaoxingHttpError } from "./http";
+import { buildWebSubmitUrl } from "../model/webform";
+import { WebPaper } from "../model/webpaper";
+import { ChaoxingAuthError, ChaoxingHttp, ChaoxingHttpError, looksLikeAuthFailure } from "./http";
+import { ChaoxingWebApi } from "./web";
 
 const HOST_MOOC1 = "https://mooc1.chaoxing.com";
 const HOST_API = "https://mooc1-api.chaoxing.com";
@@ -26,8 +29,15 @@ export interface AccountInfo {
 	stuId?: string;
 }
 
+import { unsupportedPhoneTypes } from "../model/webform";
+
 export class ChaoxingApi {
-	constructor(private http: ChaoxingHttp) {}
+    /** 网页端链路（第三方客户端用的那套：页面自带 action + 全部隐藏字段） */
+    readonly web: ChaoxingWebApi;
+
+    constructor(private http: ChaoxingHttp) {
+        this.web = new ChaoxingWebApi(http);
+    }
 
 	private accountInfo?: AccountInfo | null;
 
@@ -373,18 +383,59 @@ export class ChaoxingApi {
 		return paper;
 	}
 
-	/**
-	 * 提交作业：按试卷页面的变体自动选择提交方式。
-	 *   phone —— 手机端逐题页（#phoneSubmit），逐题 POST doNormalHomeWorkSubmit
-	 *   web   —— 整卷页（answertype），一次 POST addStudentWorkNew
-	 */
+    /**
+     * 网页端：取一份「新鲜」的试卷页。
+     *
+     * 提交地址（form 的 action）和隐藏字段都是一次性状态，必须在提交前重新取，
+     * 不能复用拉取笔记时的旧页面。找不到入口时返回 null，调用方回退手机端链路。
+     */
+    async fetchWebPaper(item: WorkListItem): Promise<WebPaper | null> {
+        return this.web.findPaperForWork(
+            { courseId: item.courseId, clazzId: item.clazzId, cpi: item.cpi },
+            item.taskrefId,
+        );
+    }
+
+    /** 网页端整卷提交 / 暂存（含提交前 validate 校验） */
+    async submitWebPaper(
+        web: WebPaper,
+        answers: Answer[],
+        opts: { draft?: boolean; attachments?: Record<string, string[]> } = {},
+    ): Promise<SubmitResult> {
+        return this.web.submit(web, answers, opts);
+    }
+
+    /** 网页端附件上传：传一个库内文件（图片/文档），返回能嵌进答案富文本的 HTML */
+    async uploadWebAttachment(
+        web: WebPaper,
+        file: { name: string; data: ArrayBuffer; mime?: string },
+    ): Promise<{ oid: string; name: string; ext: string; html: string }> {
+        return this.web.uploadAttachment(web, file);
+    }
+
+    /**
+     * 提交作业：按试卷页面的变体自动选择提交方式。
+     *   phone —— 手机端逐题页（#phoneSubmit），逐题 POST doNormalHomeWorkSubmit
+     *   web   —— 整卷页（answertype），一次 POST addStudentWorkNew
+     */
 	async submitWork(
 		paper: Paper,
 		answers: Answer[],
 		opts: { draft?: boolean; onProgress?: (done: number, total: number) => void } = {},
 	): Promise<SubmitResult> {
-		if (paper.submitMode === "phone") return this.submitPhoneQuestions(paper, answers, opts);
-		return this.submit(paper, answers, opts);
+        // 网页端与手机端逐题接口都只放行 {0,1,2,3,4,6}：其余题型没有任何逆向依据能正确提交，
+        // 旧实现会把它们当纯文本交上去。宁可拦下，也不要错交。
+        const unsupported = unsupportedPhoneTypes(paper.questions);
+        if (unsupported.length > 0) {
+            return {
+                ok: false,
+                msg: `有 ${unsupported.length} 道题的题型插件无法可靠提交（会按纯文本错交）：${unsupported
+                    .slice(0, 5)
+                    .join("、")}${unsupported.length > 5 ? "…" : ""}；请到官方网页或手机端完成这几题`,
+            };
+        }
+        if (paper.submitMode === "phone") return this.submitPhoneQuestions(paper, answers, opts);
+        return this.submit(paper, answers, opts);
 	}
 
 	/**
@@ -435,12 +486,13 @@ export class ChaoxingApi {
 		try {
 			const parsed = res.json as {
 				status?: unknown;
-				msg?: unknown;
+                msg?: unknown;
+                message?: unknown;
 				answerId?: unknown;
 			};
 			const ok = parsed?.status === true || parsed?.status === "true";
 			const answerId = parsed?.answerId !== undefined && parsed?.answerId !== null ? String(parsed.answerId) : undefined;
-			const msg = String(parsed?.msg ?? (ok ? "成功" : "服务器未返回成功"));
+            const msg = String(parsed?.message ?? parsed?.msg ?? (ok ? "成功" : "服务器未返回成功"));
 			return {
 				ok,
 				msg,
@@ -523,7 +575,7 @@ export class ChaoxingApi {
 		const form = new URLSearchParams(buildSubmitForm(paper, answers, Boolean(opts.draft)));
 
 		const res = await this.http.request({
-			url: `${HOST_MOOC1}/mooc-ans/work/addStudentWorkNew`,
+            url: buildWebSubmitUrl(`${HOST_MOOC1}/mooc-ans/work/addStudentWorkNew`, Boolean(opts.draft)),
 			method: "POST",
 			body: form.toString(),
 			contentType: "application/x-www-form-urlencoded; charset=UTF-8",
@@ -535,27 +587,27 @@ export class ChaoxingApi {
 			},
 		});
 
-		if (looksLikeLogin(res.text)) throw new ChaoxingAuthError();
-		let parsed: { status?: unknown; msg?: unknown; errorMsg?: unknown };
-		try {
-			parsed = res.json;
-		} catch {
-			throw new ChaoxingHttpError(
-				`提交接口返回了非 JSON 内容（HTTP ${res.status}）`,
-				res.status,
-				(res.text ?? "").slice(0, 300),
-			);
-		}
-		const ok = parsed?.status === true || parsed?.status === "true";
-		const msg = String(parsed?.msg ?? parsed?.errorMsg ?? (ok ? "提交成功" : "提交失败"));
-		return { ok, msg };
+        if (looksLikeAuthFailure(res.text)) throw new ChaoxingAuthError();
+        let parsed: { status?: unknown; msg?: unknown; message?: unknown; errorMsg?: unknown };
+        try {
+            parsed = res.json;
+        } catch {
+            throw new ChaoxingHttpError(
+                `提交接口返回了非 JSON 内容（HTTP ${res.status}）`,
+                res.status,
+                (res.text ?? "").slice(0, 300),
+            );
+        }
+        const ok = parsed?.status === true || parsed?.status === "true";
+        // 超星不同接口的错误字段名不一样：message / msg / errorMsg 都可能出现
+        const serverMsg = String(parsed?.message ?? parsed?.msg ?? parsed?.errorMsg ?? "").trim();
+        return { ok, msg: serverMsg || (ok ? "提交成功" : "提交失败") };
 	}
 }
 
+/** 登录态判断统一走 http.ts 的 looksLikeAuthFailure（这里只是旧调用点的兼容包装） */
 function looksLikeLogin(text: string | undefined): boolean {
-	if (!text) return false;
-	const head = text.slice(0, 2000);
-	return head.includes("passport2.chaoxing.com/login") || head.includes("请输入手机号");
+    return looksLikeAuthFailure(text ?? "");
 }
 
 function parseQuery(url: string): Record<string, string> {
