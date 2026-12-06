@@ -22,7 +22,12 @@ export interface ChaoxingSettings {
 	/** 生成顶部的信息 callout */
 	showInfoCallout: boolean;
 	/** 选择题用任务列表（勾选） */
-	choiceAsTasks: boolean;
+    choiceAsTasks: boolean;
+    /**
+     * 题型 5/7/9/10/20 等（连线/排序/完型/阅读理解…）插件没有依据能正确提交，默认拦下。
+     * 打开后不再拦截，这些题会按纯文本原样交上去（服务器多半收错，用户自己承担）。
+     */
+    allowPlainTextUnsupported: boolean;
 }
 
 export const DEFAULT_SETTINGS: ChaoxingSettings = {
@@ -34,7 +39,8 @@ export const DEFAULT_SETTINGS: ChaoxingSettings = {
 	showScoreInHeading: true,
 	showTypeInHeading: true,
 	showInfoCallout: true,
-	choiceAsTasks: true,
+    choiceAsTasks: true,
+    allowPlainTextUnsupported: false,
 };
 
 /** 由设置得到笔记样式 */
@@ -143,7 +149,21 @@ export class ChaoxingSettingTab extends PluginSettingTab {
 				}),
 			);
 
-		containerEl.createEl("h3", { text: "笔记样式" });
+        containerEl.createEl("h3", { text: "提交" });
+
+        new Setting(containerEl)
+            .setName("允许把不支持的题型按纯文本提交")
+            .setDesc(
+                "连线、排序、完型填空、阅读理解等题型（type 5/7/9/10/20…）没有任何逆向依据能正确提交，默认会拦下并列出题号。打开后不再拦截，这些题会按纯文本原样交上去——服务器多半收错或判错，后果自负。",
+            )
+            .addToggle((toggle) =>
+                toggle.setValue(this.plugin.settings.allowPlainTextUnsupported).onChange(async (value) => {
+                    this.plugin.settings.allowPlainTextUnsupported = value;
+                    await this.plugin.saveSettings();
+                }),
+            );
+
+        containerEl.createEl("h3", { text: "笔记样式" });
 		containerEl.createEl("p", {
 			text: "题目标题的格式是「## 1. 题型（分值） ^cx-题目ID」；^cx-… 是 Obsidian 原生块 ID，阅读模式下不可见，提交时靠它把作答对回题目，建议保留。",
 			cls: "chaoxing-help",
