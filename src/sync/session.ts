@@ -211,6 +211,7 @@ export class Session {
                 () =>
                     this.host.api.submitWork(paper, answers, {
                         draft,
+                        allowUnsupported: this.host.settings.allowPlainTextUnsupported,
                         onProgress: (done, total) =>
                             progress?.setMessage(`正在逐题${draft ? "暂存" : "提交"} ${done}/${total}…`),
                     }),
@@ -306,7 +307,11 @@ export class Session {
         }
 
         try {
-            return await this.host.api.submitWebPaper(web, prepared, { draft, attachments });
+            return await this.host.api.submitWebPaper(web, prepared, {
+                draft,
+                attachments,
+                allowUnsupported: this.host.settings.allowPlainTextUnsupported,
+            });
         } catch (error) {
             if (error instanceof ChaoxingAuthError) throw error;
             return this.recoverWebSubmit(item, prepared, error);

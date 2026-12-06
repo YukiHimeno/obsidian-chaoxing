@@ -244,7 +244,13 @@ export class ChaoxingWebApi {
     async submit(
         paper: WebPaper,
         answers: Answer[],
-        opts: { draft?: boolean; skipValidate?: boolean; attachments?: Record<string, string[]> } = {},
+        opts: {
+            draft?: boolean;
+            skipValidate?: boolean;
+            attachments?: Record<string, string[]>;
+            /** true = 不拦截网页端不支持的题型，按纯文本原样提交（用户显式选择） */
+            allowUnsupported?: boolean;
+        } = {},
     ): Promise<SubmitResult> {
         const draft = Boolean(opts.draft);
 
@@ -260,7 +266,7 @@ export class ChaoxingWebApi {
             return { ok: false, msg: "页面里没有解析出题目，无法提交" };
         }
 
-        const unsupported = unsupportedWebTypes(paper.questions);
+        const unsupported = opts.allowUnsupported ? [] : unsupportedWebTypes(paper.questions);
         if (unsupported.length > 0) {
             return {
                 ok: false,
@@ -272,7 +278,7 @@ export class ChaoxingWebApi {
 
         // 章节测验：暂存与正式交卷都在插件里直接发请求（见 submitChapter 的依据说明）
         if (paper.chapter) {
-            return this.submitChapter(paper, answers, draft, opts.attachments);
+            return this.submitChapter(paper, answers, draft, opts.attachments, opts.allowUnsupported);
         }
 
         if (!draft && !opts.skipValidate) {
@@ -465,11 +471,13 @@ export class ChaoxingWebApi {
         answers: Answer[],
         draft: boolean,
         attachments?: Record<string, string[]>,
+        /** true = 不拦截不支持的题型，按纯文本原样提交（用户显式选择） */
+        allowUnsupported = false,
     ): Promise<SubmitResult> {
         if (!paper.action) {
             return { ok: false, msg: "这份测验的页面没有给出提交地址（form 的 action），无法在插件内提交" };
         }
-        const unsupported = unsupportedWebTypes(paper.questions);
+        const unsupported = allowUnsupported ? [] : unsupportedWebTypes(paper.questions);
         if (unsupported.length > 0) {
             return {
                 ok: false,

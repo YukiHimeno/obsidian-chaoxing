@@ -426,7 +426,12 @@ export class ChaoxingApi {
     async submitWebPaper(
         web: WebPaper,
         answers: Answer[],
-        opts: { draft?: boolean; attachments?: Record<string, string[]> } = {},
+        opts: {
+            draft?: boolean;
+            attachments?: Record<string, string[]>;
+            /** true = 不拦截不支持的题型，按纯文本原样提交（用户显式选择） */
+            allowUnsupported?: boolean;
+        } = {},
     ): Promise<SubmitResult> {
         return this.web.submit(web, answers, opts);
     }
@@ -447,11 +452,16 @@ export class ChaoxingApi {
 	async submitWork(
 		paper: Paper,
 		answers: Answer[],
-		opts: { draft?: boolean; onProgress?: (done: number, total: number) => void } = {},
-	): Promise<SubmitResult> {
+        opts: {
+            draft?: boolean;
+            onProgress?: (done: number, total: number) => void;
+            /** true = 不拦截不支持的题型，按纯文本原样提交（用户显式选择） */
+            allowUnsupported?: boolean;
+        } = {},
+    ): Promise<SubmitResult> {
         // 网页端与手机端逐题接口都只放行 {0,1,2,3,4,6}：其余题型没有任何逆向依据能正确提交，
-        // 旧实现会把它们当纯文本交上去。宁可拦下，也不要错交。
-        const unsupported = unsupportedPhoneTypes(paper.questions);
+        // 旧实现会把它们当纯文本交上去。宁可拦下，也不要错交；用户在设置里显式选了「允许纯文本错交」时放行。
+        const unsupported = opts.allowUnsupported ? [] : unsupportedPhoneTypes(paper.questions);
         if (unsupported.length > 0) {
             return {
                 ok: false,
