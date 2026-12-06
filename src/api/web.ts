@@ -1,6 +1,6 @@
 import { MarkdownOptions, parseHtml } from "../model/html";
 import { Answer, SubmitResult } from "../model/types";
-import { buildChapterSaveUrl, buildWebSubmitForm, buildWebSubmitUrl, unsupportedWebTypes } from "../model/webform";
+import { buildChapterSaveUrl, buildChapterSubmitUrl, buildWebSubmitForm, buildWebSubmitUrl, unsupportedWebTypes } from "../model/webform";
 import { attachmentHtml, buildMultipartBody, extOf, guessMime, makeBoundary } from "../model/attachments";
 import { parseWebPaper, WebPaper } from "../model/webpaper";
 import { ChaoxingAuthError, ChaoxingHttp, ChaoxingHttpError, looksLikeAuthFailure } from "./http";
@@ -139,6 +139,83 @@ export class ChaoxingWebApi {
     }
 
     /**
+     * 章节测验入口：知识卡片页（脚本里的 `mArg`）→ `/mooc-ans/api/work`（服务器再 302 到真正的答题页）。
+     *
+     * 章节测验不在 `mooc2/work/list` 里，只能走这条链。依据公开实现（roitium/cxbrush `course.go`/`work.go`，
+     * oines/xxt-sign-android《章节测验》）：
+     *   - 卡片页 GET /mooc-ans/knowledge/cards?clazzid=&courseid=&knowledgeid=&num=0&ut=s&cpi=&mooc2=0
+     *            &isMicroCourse=false&editorPreview=0
+     *     页面里 `mArg = { defaults:{cpi,ktoken,knowledgeid,clazzId,courseid,…}, mooc2,
+     *            attachments:[{type:"workid", enc, jobid, property:{workid,_jobid,schoolid,worktype,title}}] }`
+     *   - 答题页 GET /mooc-ans/api/work?api=1&workId=[schoolid-]workid&jobid=&originJobId=&needRedirect=true
+     *            &skipHeader=true&knowledgeid=&ktoken=&cpi=&ut=s&clazzId=&type=(workB 时为 b)&enc=
+     *            &mooc2=1&courseid=
+     *     必须带 `api=1`，否则拿到的只是外壳页。
+     */
+    async listChapterWorks(course: WebCourseRef, knowledgeId: string): Promise<WebWorkEntry[]> {
+        const q = new URLSearchParams({
+            clazzid: course.clazzId,
+            courseid: course.courseId,
+            knowledgeid: knowledgeId,
+            num: "0",
+            ut: "s",
+            cpi: course.cpi,
+            mooc2: "0",
+            isMicroCourse: "false",
+            editorPreview: "0",
+        });
+        const cardsUrl = `${HOST_MOOC1}/mooc-ans/knowledge/cards?${q.toString()}`;
+        const text = await this.http.text({ url: cardsUrl, referer: REFERER_COURSE });
+        const mArg = extractMArg(text);
+        if (!mArg) return [];
+
+        const defaults = (mArg.defaults ?? {}) as Record<string, unknown>;
+        const ktoken = str(defaults.ktoken);
+        const cpi = str(defaults.cpi) || course.cpi;
+        const mooc2 = Number(mArg.mooc2) === 1;
+        const attachments = Array.isArray(mArg.attachments) ? (mArg.attachments as unknown[]) : [];
+
+        const out: WebWorkEntry[] = [];
+        for (const raw of attachments) {
+            const item = raw as Record<string, unknown> | null;
+            if (!item) continue;
+            const prop = (item.property ?? {}) as Record<string, unknown>;
+            if (str(item.type) !== "workid" && str(item.module) !== "work") continue;
+            const workid = str(prop.workid);
+            if (!workid) continue;
+
+            const jobid = str(item.jobid) || str(prop._jobid);
+            const originJobId = str(prop._jobid) || jobid;
+            const schoolid = str(prop.schoolid);
+            const worktype = str(prop.worktype);
+            const params = new URLSearchParams({
+                api: "1",
+                workId: schoolid ? `${schoolid}-${workid}` : workid,
+                jobid,
+                originJobId,
+                needRedirect: "true",
+                skipHeader: "true",
+                knowledgeid: knowledgeId,
+                ktoken,
+                cpi,
+                ut: "s",
+                clazzId: course.clazzId,
+                type: worktype === "workB" ? "b" : "",
+                enc: str(item.enc),
+                courseid: course.courseId,
+            });
+            if (mooc2) params.set("mooc2", "1");
+            out.push({
+                title: str(prop.title) || str(prop.name) || "章节测验",
+                status: "",
+                time: "",
+                url: `${HOST_MOOC1}/mooc-ans/api/work?${params.toString()}`,
+            });
+        }
+        return out;
+    }
+
+    /**
      * 提交前校验（客户端在正式交卷前都会做）。
      * 返回值：1 = 账号状态异常；2 = 需要图片验证码；其它 = 可以提交。
      */
@@ -193,8 +270,7 @@ export class ChaoxingWebApi {
             };
         }
 
-        // 章节测验：客户端的正式交卷是让 WebView 跑页面自带脚本（submitCheckTimes → addStudentWorkNewWeb），
-        // Obsidian 插件没有 WebView，这里只能按客户端 saveChapter 的方式校验 + 暂存。
+        // 章节测验：暂存与正式交卷都在插件里直接发请求（见 submitChapter 的依据说明）
         if (paper.chapter) {
             return this.submitChapter(paper, answers, draft, opts.attachments);
         }
@@ -356,14 +432,42 @@ export class ChaoxingWebApi {
         }
     }
 
-    /** 章节测验暂存（客户端 `WorkApi$saveChapter$2`）：pyFlag=1，地址结尾带 tempsave=1 */
+    /**
+     * 章节测验暂存（客户端 `WorkApi$saveChapter$2`）：pyFlag=1，地址结尾带 tempsave=1
+     */
     async saveChapter(
         paper: WebPaper,
         answers: Answer[],
         attachments?: Record<string, string[]>,
     ): Promise<SubmitResult> {
+        return this.submitChapter(paper, answers, true, attachments);
+    }
+
+    /**
+     * 章节测验：暂存或正式交卷，都在插件里发请求完成，不需要先去官方页面。
+     *
+     * 依据（公开实现，且用真实账号验证过）：
+     *   - 端点 = 页面 form 的 action 原文（`addStudentWorkNewWeb?…`，带 `_classId`/`courseid`/`token`/
+     *     `totalQuestionNum`/`workid`/`cpi`/`jobid`/`knowledgeid` 等一次性参数）
+     *     + `ua=pc&formType=post&saveStatus=1&version=1`
+     *   - body = 表单里所有带 name 的控件一个不少（`parseWebPaper` 已把 input/textarea/select 全收进
+     *     `fields`），答案字段由 `buildWebSubmitForm` 覆盖；未作答的题也要写空 `answer{id}` 与
+     *     `answertype{id}`——少字段服务器回「无效的提交，参数异常！」，缺填空的 `answertype` 回
+     *     「无效的参数：code-2！」
+     *   - `pyFlag`：暂存 `1`（地址再带 `tempsave=1`，与客户端 saveChapter 一致）；正式交卷为空
+     *   - 成功响应：`{"msg":"success!","stuStatus":4,"status":true}`
+     *
+     * 第三方客户端是在 WebView 里让页面脚本 `submitCheckTimes()` 发这条请求；插件没有 WebView，
+     * 但这条请求本身就是「表单序列化 + 固定查询参数」，可以直接发。
+     */
+    private async submitChapter(
+        paper: WebPaper,
+        answers: Answer[],
+        draft: boolean,
+        attachments?: Record<string, string[]>,
+    ): Promise<SubmitResult> {
         if (!paper.action) {
-            return { ok: false, msg: "这份测验不能在插件内保存（页面没有给出提交地址）" };
+            return { ok: false, msg: "这份测验的页面没有给出提交地址（form 的 action），无法在插件内提交" };
         }
         const unsupported = unsupportedWebTypes(paper.questions);
         if (unsupported.length > 0) {
@@ -375,14 +479,23 @@ export class ChaoxingWebApi {
             };
         }
 
+        const status = await this.validateChapter(paper);
+        if (status === 1) throw new ChaoxingAuthError("账号状态异常，请重新登录后再提交");
+        if (status === 2 && !draft) {
+            return {
+                ok: false,
+                msg: "这次提交需要图片验证码，插件无法自动通过；请先「保存（暂存）」，再到官方网页端提交",
+            };
+        }
+
         const form = buildWebSubmitForm({
             fields: paper.fields,
             questions: paper.questions,
             answers,
-            draft: true,
+            draft,
             attachments,
         });
-        const endpoint = buildChapterSaveUrl(paper.action);
+        const endpoint = draft ? buildChapterSaveUrl(paper.action) : buildChapterSubmitUrl(paper.action);
         const res = await this.http.request({
             url: endpoint,
             method: "POST",
@@ -397,55 +510,77 @@ export class ChaoxingWebApi {
         });
 
         const text = res.text ?? "";
-        if (looksLikeAuthFailure(text)) throw new ChaoxingAuthError();
+        if (looksLikeAuthFailure(text) || text.includes("passport2.chaoxing.com/login")) {
+            throw new ChaoxingAuthError();
+        }
         let parsed: SubmitJson | null = null;
         try {
             parsed = res.json as SubmitJson;
         } catch {
             parsed = null;
         }
-        const savedMsg = "章节测验已暂时保存，完成后请到官方网页端提交";
+        const okMsg = draft ? "章节测验已暂时保存，之后可以直接在插件里交卷" : "章节测验已提交";
         if (!parsed) {
             const ok = /"status"\s*:\s*true/i.test(text);
             return {
                 ok,
                 msg: ok
-                    ? savedMsg
-                    : `保存接口返回了非 JSON 内容（HTTP ${res.status}）：${text.replace(/\s+/g, " ").slice(0, 120)}`,
+                    ? okMsg
+                    : `提交接口返回了非 JSON 内容（HTTP ${res.status}）：${text.replace(/\s+/g, " ").slice(0, 120)}`,
             };
         }
         const ok = parsed.status === true || parsed.status === "true";
         const serverMsg = String(parsed.message ?? parsed.msg ?? parsed.errorMsg ?? "").trim();
         return {
             ok,
-            msg: ok ? savedMsg : serverMsg || "保存失败",
-            debug: ok ? undefined : { endpoint, httpStatus: res.status, serverMessage: serverMsg },
+            msg: ok ? okMsg : serverMsg || (draft ? "保存失败" : "提交失败"),
+            debug: ok
+                ? undefined
+                : {
+                      endpoint,
+                      httpStatus: res.status,
+                      serverMessage: serverMsg,
+                      questionCount: paper.questions.length,
+                      answerCount: answers.length,
+                      fieldCount: Object.keys(form).length,
+                  },
         };
     }
+}
 
-    /**
-     * 章节测验：校验 + 暂存。
-     *
-     * 客户端的正式交卷（`ChapterQuizSubmit`）是把答案写进 WebView 里的页面 DOM，再由页面自带脚本
-     * `submitCheckTimes()` 发 `addStudentWorkNewWeb`；请求体由页面脚本拼装，反编译结果里没有。
-     * Obsidian 的公开 API 没有 WebView（`obsidian.d.ts` 里没有），插件发不出这个请求，
-     * 所以这里只做暂存，正式交卷仍要到官方页面完成——返回 ok=false 并说明原因，不冒充已提交。
-     */
-    private async submitChapter(
-        paper: WebPaper,
-        answers: Answer[],
-        draft: boolean,
-        attachments?: Record<string, string[]>,
-    ): Promise<SubmitResult> {
-        const status = await this.validateChapter(paper);
-        if (status === 1) throw new ChaoxingAuthError("账号状态异常，请重新登录后再提交");
-        const saved = await this.saveChapter(paper, answers, attachments);
-        if (!saved.ok || draft) return saved;
-        return {
-            ok: false,
-            msg:
-                "章节测验已暂存，但正式交卷必须由页面自带脚本在浏览器里完成（客户端用的是 WebView），插件无法代发；请到官方网页端提交。" +
-                (status === 2 ? "（这次提交还需要图片验证码）" : ""),
-        };
+function str(value: unknown): string {
+    if (value === null || value === undefined) return "";
+    return String(value).trim();
+}
+
+/** 从卡片页 HTML 里取出 `mArg = {...}` 这段 JSON（按括号配平扫描，字符串里的括号不算） */
+function extractMArg(html: string): Record<string, unknown> | null {
+    const match = /mArg\s*=\s*\{/.exec(html);
+    if (!match) return null;
+    const start = match.index + match[0].length - 1;
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+    for (let i = start; i < html.length; i++) {
+        const ch = html[i];
+        if (inStr) {
+            if (esc) esc = false;
+            else if (ch === "\\") esc = true;
+            else if (ch === '"') inStr = false;
+            continue;
+        }
+        if (ch === '"') inStr = true;
+        else if (ch === "{") depth++;
+        else if (ch === "}") {
+            depth--;
+            if (depth === 0) {
+                try {
+                    return JSON.parse(html.slice(start, i + 1)) as Record<string, unknown>;
+                } catch {
+                    return null;
+                }
+            }
+        }
     }
+    return null;
 }

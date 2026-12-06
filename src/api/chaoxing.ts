@@ -390,10 +390,36 @@ export class ChaoxingApi {
      * 不能复用拉取笔记时的旧页面。找不到入口时返回 null，调用方回退手机端链路。
      */
     async fetchWebPaper(item: WorkListItem): Promise<WebPaper | null> {
-        return this.web.findPaperForWork(
-            { courseId: item.courseId, clazzId: item.clazzId, cpi: item.cpi },
-            item.taskrefId,
-        );
+        const course = { courseId: item.courseId, clazzId: item.clazzId, cpi: item.cpi };
+        const fromList = await this.web.findPaperForWork(course, item.taskrefId);
+        if (fromList) return fromList;
+
+        // 章节测验不在作业列表里：知识卡片 → /mooc-ans/api/work（见 ChaoxingWebApi.listChapterWorks）
+        const knowledgeId = await this.resolveKnowledgeId(item);
+        if (!knowledgeId) return null;
+        const works = await this.web.listChapterWorks(course, knowledgeId);
+        if (works.length === 0) return null;
+        const wanted = (item.title ?? "").trim();
+        const picked =
+            works.length === 1 ? works[0] : (wanted ? works.find((w) => w.title.includes(wanted)) : undefined);
+        // 一章里有多份测验、又认不出是哪一份时不猜：返回 null，让调用方回退手机端链路
+        if (!picked) return null;
+        return this.web.fetchPaper(picked.url);
+    }
+
+    /** 章节 id（knowledgeid）：列表链接里带就直接用，否则到「进入作业」页面里找 */
+    private async resolveKnowledgeId(item: WorkListItem): Promise<string> {
+        for (const [key, value] of Object.entries(parseQuery(item.rawUrl))) {
+            if (/^knowledgeid$/i.test(key) && value) return value;
+        }
+        try {
+            const { html } = await this.enterWork(item);
+            const found = /knowledgeid\s*[=:]\s*["']?(\d{4,})/i.exec(html);
+            return found?.[1] ?? "";
+        } catch (error) {
+            console.warn("[chaoxing] 取章节 id 失败", error);
+            return "";
+        }
     }
 
     /** 网页端整卷提交 / 暂存（含提交前 validate 校验） */
