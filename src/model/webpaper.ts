@@ -59,6 +59,18 @@ function textOf(el: Element | null): string {
     return (el?.textContent ?? "").trim();
 }
 
+/**
+ * 选项键。
+ *
+ * 普通作业页 `.num_option[data]` 就是 "A"/"B"；章节测验页的 `data` 形如 `"A|true|false"`
+ * （判断题第一段直接是 `true`/`false`），提交时服务器认的是第一段，所以这里统一取第一段。
+ */
+function optionKey(el: Element): string {
+    const raw = (el.getAttribute("data") ?? "").trim();
+    const first = raw.split("|")[0]?.trim() ?? "";
+    return first || textOf(el);
+}
+
 async function parseWebQuestion(block: Element, opts: MarkdownOptions): Promise<Question | null> {
     const id = block.getAttribute("data") ?? "";
     if (!id) return null;
@@ -85,11 +97,22 @@ async function parseWebQuestion(block: Element, opts: MarkdownOptions): Promise<
     for (const bg of Array.from(block.querySelectorAll("div.answerBg"))) {
         const keyEl = bg.querySelector(".num_option, .num_option_dx");
         if (!keyEl) continue;
-        const key = (keyEl.getAttribute("data") ?? "").trim() || textOf(keyEl);
+        const key = optionKey(keyEl);
         if (!key) continue;
         const body = bg.querySelector(".answer_p");
         const text = body ? await nodeToMarkdown(body, opts) : "";
         options.push({ letter: key, text: text || textOf(body) });
+    }
+    // 章节测验页没有 div.answerBg：选项是 span.num_option[data]（客户端脚本用 .choice{id}[data] 点选）
+    if (options.length === 0) {
+        for (const keyEl of Array.from(block.querySelectorAll("span.num_option[data], span.num_option_dx[data]"))) {
+            const key = optionKey(keyEl);
+            if (!key) continue;
+            const row = keyEl.closest("li, div");
+            const body = row?.querySelector(".answer_p") ?? null;
+            const text = body ? await nodeToMarkdown(body, opts) : "";
+            options.push({ letter: key, text: text || textOf(body) });
+        }
     }
 
     // 填空空数
@@ -135,21 +158,46 @@ async function parseWebQuestion(block: Element, opts: MarkdownOptions): Promise<
 /** 解析网页端作业页 */
 export async function parseWebPaper(html: string, pageUrl: string, opts: MarkdownOptions = {}): Promise<WebPaper> {
     const doc = parseHtml(html);
-    const chapter = Boolean(doc.querySelector("form#form1")) && doc.querySelectorAll("div.singleQuesId").length > 0;
-    const form = doc.querySelector("form#submitForm") ?? doc.querySelector("form#form1");
+    // 提交表单：普通作业是 form#submitForm；章节测验页是 form#form1，
+    // 兜底再按 action 认（公开实现 roitium/cxbrush：id=form1 或 action 含 addStudentWorkNewWeb）
+    const form =
+        doc.querySelector("form#submitForm") ??
+        doc.querySelector("form#form1") ??
+        Array.from(doc.querySelectorAll("form")).find((f) =>
+            (f.getAttribute("action") ?? "").includes("addStudentWorkNewWeb"),
+        ) ??
+        null;
+    const action = form ? absUrl(form.getAttribute("action"), pageUrl) || null : null;
 
+    const singleBlocks = Array.from(doc.querySelectorAll("div.singleQuesId"));
+    const chapter =
+        singleBlocks.length > 0 &&
+        (Boolean(doc.querySelector("form#form1")) || (action ?? "").includes("addStudentWorkNewWeb"));
+
+    // 表单里所有带 name 的控件，一个都不能少：服务器按 answerwqbid 里的题号逐个点数，
+    // 少字段会回「无效的提交，参数异常！」。所以除 input 外还要收 textarea（填空/简答的答案域）和 select。
     const fields: Record<string, string> = {};
     if (form) {
-        for (const input of Array.from(form.querySelectorAll("input[name]"))) {
-            const name = input.getAttribute("name") ?? "";
+        for (const el of Array.from(form.querySelectorAll("input[name], textarea[name], select[name]"))) {
+            const name = el.getAttribute("name") ?? "";
             if (!name) continue;
-            fields[name] = input.getAttribute("value") ?? "";
+            const type = (el.getAttribute("type") ?? "").toLowerCase();
+            if (type === "submit" || type === "button" || type === "reset" || type === "file") continue;
+            const tag = el.tagName.toLowerCase();
+            if (tag === "textarea") {
+                fields[name] = el.textContent ?? "";
+            } else if (tag === "select") {
+                const selected = el.querySelector("option[selected]") ?? el.querySelector("option");
+                fields[name] = selected?.getAttribute("value") ?? "";
+            } else {
+                fields[name] = el.getAttribute("value") ?? "";
+            }
         }
     }
 
     const questions: Question[] = [];
     const normalBlocks = Array.from(doc.querySelectorAll("div.questionLi"));
-    const blocks = normalBlocks.length > 0 ? normalBlocks : Array.from(doc.querySelectorAll("div.singleQuesId"));
+    const blocks = normalBlocks.length > 0 ? normalBlocks : singleBlocks;
     for (const block of blocks) {
         const q = await parseWebQuestion(block, opts);
         if (q) questions.push(q);
@@ -160,7 +208,7 @@ export async function parseWebPaper(html: string, pageUrl: string, opts: Markdow
 
     return {
         pageUrl,
-        action: form ? absUrl(form.getAttribute("action"), pageUrl) || null : null,
+        action,
         fields,
         questions,
         upload: {

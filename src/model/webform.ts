@@ -144,3 +144,26 @@ export function buildChapterSaveUrl(action: string): string {
     const suffix = "ua=pc&formType=post&saveStatus=1&version=1&tempsave=1";
     return action.includes("?") ? `${action}&${suffix}` : `${action}?${suffix}`;
 }
+
+/**
+ * 章节测验正式交卷地址：页面 form 的 action 原文（`addStudentWorkNewWeb?…`，里面带
+ * `_classId`/`courseid`/`token`/`totalQuestionNum`/`workid`/`cpi`/`jobid`/`knowledgeid` 等一次性参数），
+ * 再补上 `ua=pc&formType=post&saveStatus=1&version=1`。
+ *
+ * 与公开实现一致（roitium/cxbrush `WorkForm.SubmitURL()`；oines/xxt-sign-android《章节测验》，
+ * 后者用真实账号验证过「action 原文 + 这四个参数」可以交卷成功）。用 set 而不是拼接，
+ * 避免页面 action 里已经带同名参数时重复。
+ */
+export function buildChapterSubmitUrl(action: string): string {
+    try {
+        const url = new URL(action);
+        url.searchParams.set("ua", "pc");
+        url.searchParams.set("formType", "post");
+        url.searchParams.set("saveStatus", "1");
+        url.searchParams.set("version", "1");
+        return url.toString();
+    } catch {
+        const suffix = "ua=pc&formType=post&saveStatus=1&version=1";
+        return action.includes("?") ? `${action}&${suffix}` : `${action}?${suffix}`;
+    }
+}
