@@ -1,6 +1,6 @@
 {
 	"name": "obsidian-chaoxing",
-	"version": "0.1.14",
+	"version": "0.1.15",
 	"description": "Pull, answer and submit Chaoxing (学习通) homework inside Obsidian.",
 	"private": true,
 	"type": "module",
